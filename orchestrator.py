@@ -1,59 +1,29 @@
 import asyncio
 import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from google.antigravity import Agent, LocalAgentConfig, types
-from google.antigravity.hooks import hooks
 from skills import SkillRegistry
 from skills.base import SkillInput, SkillOutput
 from skills.skillgraph import SkillGraph, SkillNode
 
 logger = logging.getLogger(__name__)
 
+EventCallback = Callable[[str], Awaitable[None] | None]
+
 # ==========================================
 # BIMAgent: Central Deep Research Orchestrator
+# HTTP /query uses this module (Antigravity-free).
+# CLI agent loop lives in agent_loop.py.
 # ==========================================
 
 
-class BIMAgentState:
-    def __init__(self):
-        self.goals = ["parse_query", "route_to_tri_modal", "synthesize_results"]
-        self.current_goal_idx = 0
-
-
-state = BIMAgentState()
-
-
-# --- Antigravity hooks (agent loop) ---
-
-
-@hooks.on_session_start
-async def on_start():
-    skills = SkillRegistry.list_skills()
-    print(f"[BIMAgent] Session started. Loaded {len(skills)} skill(s): {[s['name'] for s in skills]}")
-    print("[BIMAgent] Loading Deep Research Skillgraph.")
-
-
-@hooks.pre_turn
-async def pre_turn(data: str) -> types.HookResult:
-    print(f"[BIMAgent Loop] Analyzing Goal: {state.goals[state.current_goal_idx]}")
-    return types.HookResult(allow=True)
-
-
-@hooks.post_turn
-async def post_turn(data: str):
-    print(f"[BIMAgent] Turn complete. Checking goal completion.")
-    if state.current_goal_idx < len(state.goals) - 1:
-        state.current_goal_idx += 1
-
-
-@hooks.pre_tool_call_decide
-async def pre_tool(data: types.ToolCall) -> types.HookResult:
-    print(f"[BIMAgent] Spawning subagent or skill for tool: {data.name}")
-    return types.HookResult(allow=True)
-
-
-# --- SkillGraph execution engine ---
+async def _emit(on_event: EventCallback | None, message: str) -> None:
+    if on_event is None:
+        return
+    result = on_event(message)
+    if asyncio.iscoroutine(result):
+        await result
 
 
 async def execute_skillgraph(
@@ -61,6 +31,7 @@ async def execute_skillgraph(
     global_context: dict[str, Any] | None = None,
     global_timeout: float = 60.0,
     global_retries: int = 3,
+    on_event: EventCallback | None = None,
 ) -> dict[str, SkillOutput]:
     levels = graph.get_levels()
     results: dict[str, SkillOutput] = {}
@@ -89,38 +60,54 @@ async def execute_skillgraph(
 
                 async def run_with_retry(
                     skill_name: str = node.skill_ref,
+                    node_label: str = node_name,
                     inp: SkillInput = SkillInput(query=query, context=merged_context or None),
                     retries_left: int = retries,
                     timeout_s: float = timeout,
                 ) -> SkillOutput:
+                    await _emit(on_event, f"Running skill '{node_label}' ({skill_name})")
                     last_exc: Exception | None = None
                     for attempt in range(retries_left):
                         try:
                             skill = SkillRegistry.get(skill_name)
-                            return await asyncio.wait_for(
+                            output = await asyncio.wait_for(
                                 skill.execute(inp),
                                 timeout=timeout_s,
                             )
+                            if output.error:
+                                await _emit(
+                                    on_event,
+                                    f"Skill '{node_label}' error: {output.error}",
+                                )
+                            else:
+                                await _emit(on_event, f"Skill '{node_label}' succeeded")
+                            return output
                         except asyncio.TimeoutError as e:
                             last_exc = e
                             logger.warning(
                                 "Skill '%s' timed out (attempt %d/%d)",
-                                skill_name, attempt + 1, retries_left,
+                                skill_name,
+                                attempt + 1,
+                                retries_left,
                             )
-                        except KeyError as e:
-                            return SkillOutput(
-                                result={},
-                                error=f"Skill '{skill_name}' not found in registry",
-                            )
+                        except KeyError:
+                            msg = f"Skill '{skill_name}' not found in registry"
+                            await _emit(on_event, f"Skill '{node_label}' error: {msg}")
+                            return SkillOutput(result={}, error=msg)
                         except Exception as e:
                             last_exc = e
                             logger.warning(
                                 "Skill '%s' failed (attempt %d/%d): %s",
-                                skill_name, attempt + 1, retries_left, e,
+                                skill_name,
+                                attempt + 1,
+                                retries_left,
+                                e,
                             )
                         if attempt < retries_left - 1:
                             await asyncio.sleep(min(1.0 * (2**attempt), 10.0))
-                    return SkillOutput(result={}, error=str(last_exc or "Unknown error"))
+                    err = str(last_exc or "Unknown error")
+                    await _emit(on_event, f"Skill '{node_label}' error: {err}")
+                    return SkillOutput(result={}, error=err)
 
                 tasks[node_name] = tg.create_task(run_with_retry())
 
@@ -130,41 +117,49 @@ async def execute_skillgraph(
                 results[node_name] = output
             except Exception as e:
                 results[node_name] = SkillOutput(result={}, error=str(e))
+                await _emit(on_event, f"Skill '{node_name}' error: {e}")
 
     return results
 
 
-# --- Workflow entry point for HTTP API ---
-
-
-async def run_workflow(query: str) -> dict:
-    registered = SkillRegistry.list_skills()
-    if not registered:
-        return {
-            "query": query,
-            "generation": "No skills registered. Cannot execute workflow.",
-            "trace": ["No skills available in registry"],
-        }
-
+def _build_query_graph(registered: list[dict]) -> SkillGraph:
+    """Build a search-oriented DAG: bimindex_search runs; others are optional leaf skills."""
     graph = SkillGraph()
-    for entry in registered:
-        graph.add_node(SkillNode(
-            name=entry["name"],
-            skill_ref=entry["name"],
-            dependencies=[],
-            timeout=30.0,
-            max_retries=3,
-        ))
+    search_skills = {"bimindex_search"}
+    other_skills = [e for e in registered if e["name"] not in search_skills]
 
-    trace: list[str] = []
-    try:
-        results = await execute_skillgraph(graph, global_context={"query": query})
-    except Exception as e:
-        logger.exception("Workflow execution failed")
-        return {"query": query, "generation": "", "trace": [f"Workflow execution failed: {e}"]}
+    if any(e["name"] == "bimindex_search" for e in registered):
+        graph.add_node(
+            SkillNode(
+                name="bimindex_search",
+                skill_ref="bimindex_search",
+                dependencies=[],
+                timeout=30.0,
+                max_retries=3,
+            )
+        )
 
+    for entry in other_skills:
+        if entry["name"] == "bimextract":
+            continue
+        graph.add_node(
+            SkillNode(
+                name=entry["name"],
+                skill_ref=entry["name"],
+                dependencies=[],
+                timeout=30.0,
+                max_retries=3,
+            )
+        )
+
+    return graph
+
+
+def _synthesize_generation(query: str, results: dict[str, SkillOutput]) -> tuple[str, list[str]]:
     generation = ""
     retrieved_snippets: list[str] = []
+    trace: list[str] = []
+
     for name, output in results.items():
         if output.error:
             trace.append(f"Skill '{name}' error: {output.error}")
@@ -172,7 +167,6 @@ async def run_workflow(query: str) -> dict:
         trace.append(f"Skill '{name}' succeeded")
         if not isinstance(output.result, dict):
             continue
-        # Direct text response from a skill.
         candidate = (
             output.result.get("generation")
             or output.result.get("response")
@@ -180,16 +174,12 @@ async def run_workflow(query: str) -> dict:
         )
         if candidate and isinstance(candidate, str):
             generation = candidate
-        # Surfaced retrieval results (e.g. BIMIndexSearchSkill) -> collect snippets.
         for doc in output.result.get("results", []) or []:
             snippet = doc.get("snippet") or doc.get("text") or doc.get("body") or ""
             title = doc.get("title") or doc.get("id") or ""
             if snippet:
                 retrieved_snippets.append(f"{title}: {snippet}" if title else snippet)
 
-    # Synthesize a grounded answer from retrieved context when no skill produced
-    # a direct generation. This makes the end-to-end BIMAgent -> BIMIndex flow
-    # return a useful answer without requiring an external LLM key.
     if not generation and retrieved_snippets:
         bullets = "\n".join(f"• {s}" for s in retrieved_snippets[:8])
         generation = (
@@ -199,29 +189,69 @@ async def run_workflow(query: str) -> dict:
     elif not generation:
         generation = "No retrieval results were returned for this query."
 
+    return generation, trace
+
+
+async def run_workflow(
+    query: str,
+    on_event: EventCallback | None = None,
+) -> dict:
+    registered = SkillRegistry.list_skills()
+    if not registered:
+        return {
+            "query": query,
+            "generation": "No skills registered. Cannot execute workflow.",
+            "trace": ["No skills available in registry"],
+        }
+
+    await _emit(on_event, "Starting workflow")
+    graph = _build_query_graph(registered)
+
+    try:
+        results = await execute_skillgraph(
+            graph,
+            global_context={"query": query, "search_type": "vectorless"},
+            on_event=on_event,
+        )
+    except Exception as e:
+        logger.exception("Workflow execution failed")
+        return {"query": query, "generation": "", "trace": [f"Workflow execution failed: {e}"]}
+
+    generation, trace = _synthesize_generation(query, results)
+    await _emit(on_event, "Workflow complete")
+
     return {
         "query": query,
         "generation": generation,
         "trace": trace,
-        "retrieved_count": len(retrieved_snippets),
+        "retrieved_count": len(
+            [
+                s
+                for out in results.values()
+                if isinstance(out.result, dict)
+                for s in (out.result.get("results") or [])
+            ]
+        ),
     }
 
 
-async def run_bim_agent():
-    config = LocalAgentConfig(
-        capabilities=types.CapabilitiesConfig(enable_subagents=True, enable_tools=True),
-        skills_paths=["./skills"],
-        hooks=[on_start, pre_turn, post_turn, pre_tool],
-    )
+async def run_workflow_stream(query: str) -> AsyncIterator[dict[str, Any]]:
+    """Yield trace events during execution, then a final result payload."""
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
-    async with Agent(config) as agent:
-        print("[BIMAgent] Orchestrator Loop Initialized.")
-        response = await agent.chat(
-            "Execute the deep research workflow for query 'RAG scaling laws 2026'. "
-            "Use subagents to perform parallel Tri-Modal retrieval across BIMIndex and BIMExtract."
-        )
-        print(await response.text())
+    async def on_event(message: str) -> None:
+        await queue.put({"type": "trace", "message": message})
 
+    async def run() -> None:
+        result = await run_workflow(query, on_event=on_event)
+        await queue.put({"type": "result", "data": result})
 
-if __name__ == "__main__":
-    asyncio.run(run_bim_agent())
+    task = asyncio.create_task(run())
+    try:
+        while True:
+            item = await queue.get()
+            yield item
+            if item.get("type") == "result":
+                break
+    finally:
+        await task
