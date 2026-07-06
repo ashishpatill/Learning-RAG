@@ -2,7 +2,7 @@
 
 Before starting any task, read `ROUTING.md` to compute the offload score and select the correct model.
 
-**Last updated: 2026-06-26** — All Phase 1–7 tasks complete. Cross-repo integration improved: `run_workflow` synthesizes grounded answers from BIMIndex results; `config.py` tolerates ecosystem env vars. Platform orchestration verified with 26 end-to-end scenarios.
+**Last updated: 2026-07-07** — Phase 3 hardening complete: port fix, ingest→index handoff, skill-level SSE traces, 26 new unit tests (39 total).
 
 ---
 
@@ -115,7 +115,16 @@ Before starting any task, read `ROUTING.md` to compute the offload score and sel
 
 | Task | Priority | Notes |
 |------|----------|-------|
-| Add tests for `orchestrator.py` `execute_skillgraph()` | Low | Currently only test_router, test_crag, test_rrf, test_qdrant, test_streaming, test_deps exist |
-| Add tests for `skills/skillgraph.py` (DAG validation, cycle detection) | Low | Not currently tested |
-| Add tests for `skills/session.py` (Redis/in-memory round-trip) | Low | Not currently tested |
-| Add tests for `skills/search_bimindex.py` and `extract_bimextract.py` (mocked) | Low | Cross-repo skills not yet unit-tested |
+| LangGraph CRAG path in `app/orchestrator/graph.py` | Low | Legacy Qdrant flow; HTTP `/query` uses Antigravity SkillGraph only |
+
+## Phase 3 Hardening — **DONE** (2026-07-07)
+
+| Task | Status | Detail |
+|------|--------|--------|
+| Fix `BIMINDEX_URL` default 8100 → 8001 | ✅ | `skills/search_bimindex.py` |
+| Unify `/query` on Antigravity SkillGraph | ✅ | `orchestrator.py` (HTTP); Antigravity CLI moved to `agent_loop.py` |
+| Mocked HTTP unit tests for cross-repo skills | ✅ | `tests/test_search_bimindex.py`, `tests/test_extract_bimextract.py` |
+| Orchestrator DAG tests | ✅ | `tests/test_orchestrator.py`, `tests/test_skillgraph.py` |
+| Session store tests | ✅ | `tests/test_session.py` (in-memory + mocked Redis) |
+| BIMExtract ingest → BIMIndex handoff | ✅ | `skills/extract_bimextract.py` POSTs chunks to `/ingest` after ingest pipeline |
+| Skill-level SSE trace events | ✅ | `run_workflow_stream()` + `generate_stream()` emits `type: trace` events |
