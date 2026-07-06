@@ -11,7 +11,7 @@ from skills.base import BaseSkill, SkillInput, SkillOutput
 
 logger = logging.getLogger(__name__)
 
-BIMINDEX_URL = os.getenv("BIMINDEX_URL", "http://localhost:8100")
+BIMINDEX_URL = os.getenv("BIMINDEX_URL", "http://localhost:8001")
 
 _SEARCH_ENDPOINTS: dict[str, str] = {
     "vectorless": "/search/vectorless",

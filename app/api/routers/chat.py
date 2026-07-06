@@ -3,7 +3,7 @@ import json
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from orchestrator import run_workflow
+from orchestrator import run_workflow, run_workflow_stream
 
 router = APIRouter()
 
@@ -20,16 +20,35 @@ class QueryResponse(BaseModel):
 
 
 async def generate_stream(query: str, session, session_store):
-    yield f"data: {json.dumps({'type': 'status', 'message': 'Processing query...', 'session_id': session.session_id})}\n\n"
+    yield (
+        f"data: {json.dumps({'type': 'status', 'message': 'Processing query...', 'session_id': session.session_id})}\n\n"
+    )
     try:
-        result = await run_workflow(query)
-        response_text = result.get("generation", result.get("response", "No response generated"))
+        result_payload: dict | None = None
+        async for event in run_workflow_stream(query):
+            if event.get("type") == "trace":
+                yield (
+                    f"data: {json.dumps({'type': 'trace', 'message': event['message'], 'session_id': session.session_id})}\n\n"
+                )
+            elif event.get("type") == "result":
+                result_payload = event.get("data", {})
+
+        if result_payload is None:
+            result_payload = await run_workflow(query)
+
+        response_text = result_payload.get(
+            "generation", result_payload.get("response", "No response generated")
+        )
         session.messages.append({"role": "assistant", "content": response_text})
-        session.skill_results[query] = result
+        session.skill_results[query] = result_payload
         await session_store.update_session(session)
-        yield f"data: {json.dumps({'type': 'result', 'data': {'response': response_text, 'trace': result.get('trace', [])}, 'session_id': session.session_id})}\n\n"
+        yield (
+            f"data: {json.dumps({'type': 'result', 'data': {'response': response_text, 'trace': result_payload.get('trace', [])}, 'session_id': session.session_id})}\n\n"
+        )
     except Exception as e:
-        yield f"data: {json.dumps({'type': 'error', 'message': str(e), 'session_id': session.session_id})}\n\n"
+        yield (
+            f"data: {json.dumps({'type': 'error', 'message': str(e), 'session_id': session.session_id})}\n\n"
+        )
     yield "data: [DONE]\n\n"
 
 
